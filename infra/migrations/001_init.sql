@@ -174,6 +174,7 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
 
+GRANT USAGE ON SCHEMA public TO loader, detector, evaluator;
 GRANT SELECT ON config TO detector, loader, evaluator;
 GRANT SELECT ON customers, accounts, transactions, runs TO detector;
 GRANT INSERT, SELECT ON alerts, investigations TO detector;
