@@ -1,0 +1,8 @@
+.env
+*.pem
+*.key
+.gcloud/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.DS_Store
