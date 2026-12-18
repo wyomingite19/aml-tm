@@ -14,10 +14,13 @@ AML-TM: comparison of AML detection methods on synthetic bank transaction data.
 - `engines/`
 - `evaluation/`
 - `infra/migrations/`
+- `infra/design/`
 - `notebooks/`
 - `bi/`
 
 ## Conventions
 - Identifiers in code are English.
 - SQL migrations: `infra/migrations/NNN_<name>.sql`, run as `postgres` via the Query editor.
+- Apply `002_run_scope.sql` before the compatibility smoke script; run `002_verify.sql` afterwards.
 - Passwords and secrets stay out of the repo.
+- Experimental choices and role boundaries are documented in `infra/design/run-scope.md`.

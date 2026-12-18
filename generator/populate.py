@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Minimal deterministic background-population smoke test for AML-TM.
+"""Compatibility smoke test for the run-scoped AML-TM schema.
 
-Uses the loader role only: reads config and inserts customers, accounts,
-transactions, and a runs row. Laundering cases and labels come later.
+This is not the calibrated background generator. It uses the loader role only,
+requires no other active run, and inserts one explicitly active smoke run.
+Laundering cases and labels remain intentionally unimplemented.
 """
 
 import argparse
@@ -10,6 +11,7 @@ import datetime as dt
 import os
 import random
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -31,6 +33,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.customers < 1 or args.transactions < 0:
+        raise SystemExit("--customers must be positive and --transactions non-negative")
+
     host = required_env("AML_DB_HOST")
     dbname = os.environ.get("AML_DB_NAME", "aml")
     user = os.environ.get("AML_DB_USER", "thesis_loader")
@@ -53,17 +58,34 @@ def main() -> None:
             seed = int(sim["seed_bg"])
             window_start = dt.date.fromisoformat(sim["window_start"])
             window_end = dt.date.fromisoformat(sim["window_end"])
+            timezone = ZoneInfo(sim.get("timezone", "Europe/Warsaw"))
             rng = random.Random(seed)
+
+            cur.execute("SELECT run_id FROM runs WHERE is_active = true FOR UPDATE")
+            active = cur.fetchone()
+            if active is not None:
+                raise RuntimeError(
+                    f"run_id={active[0]} is already active; archive and deactivate it first"
+                )
 
             cur.execute(
                 """
-                INSERT INTO runs (run_type, seed, details_json)
-                VALUES (%s, %s, %s)
+                INSERT INTO runs (
+                    run_type, seed, seed_bg, scenario, is_benchmark, is_active,
+                    config_snapshot, generator_version, details_json
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING run_id
                 """,
                 (
                     "generator_smoke",
                     seed,
+                    seed,
+                    "smoke",
+                    False,
+                    True,
+                    Jsonb(sim),
+                    "smoke-compat-002",
                     Jsonb({
                         "customers": args.customers,
                         "transactions": args.transactions,
@@ -77,11 +99,14 @@ def main() -> None:
                 opened_at = window_start + dt.timedelta(days=rng.randint(0, 30))
                 cur.execute(
                     """
-                    INSERT INTO customers (type, segment, opened_at, country, profile_json)
-                    VALUES (%s, %s, %s, %s, %s)
+                    INSERT INTO customers (
+                        run_id, type, segment, opened_at, country, profile_json
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     RETURNING customer_id
                     """,
                     (
+                        run_id,
                         rng.choice(["person", "company"]),
                         rng.choice(["retail", "sme", "corporate"]),
                         opened_at,
@@ -94,11 +119,13 @@ def main() -> None:
                 for _ in range(rng.randint(1, 2)):
                     cur.execute(
                         """
-                        INSERT INTO accounts (customer_id, currency, opened_at, dormant)
-                        VALUES (%s, %s, %s, %s)
+                        INSERT INTO accounts (
+                            run_id, customer_id, currency, opened_at, dormant
+                        )
+                        VALUES (%s, %s, %s, %s, %s)
                         RETURNING account_id
                         """,
-                        (customer_id, "PLN", opened_at, False),
+                        (run_id, customer_id, "PLN", opened_at, False),
                     )
                     account_ids.append(cur.fetchone()[0])
 
@@ -110,37 +137,51 @@ def main() -> None:
                 occurred_at = dt.datetime.combine(
                     window_start + dt.timedelta(days=rng.randint(0, window_days)),
                     dt.time(rng.randint(0, 23), rng.randint(0, 59)),
-                    tzinfo=dt.timezone.utc,
+                    tzinfo=timezone,
                 )
-                account_src, account_dst = rng.sample(account_ids, 2)
                 kind = rng.choice(
                     ["transfer", "blik", "cash_deposit", "cash_withdrawal"]
                 )
+                country_src = None
+                country_dst = None
 
-                if kind in ("cash_deposit", "cash_withdrawal"):
-                    dst_id = None
-                    country_dst = None
+                if kind == "cash_deposit":
+                    account_src = None
+                    account_dst = rng.choice(account_ids)
+                    channel = rng.choice(["atm", "branch"])
+                elif kind == "cash_withdrawal":
+                    account_src = rng.choice(account_ids)
+                    account_dst = None
+                    channel = rng.choice(["atm", "branch"])
                 else:
-                    dst_id = account_dst
-                    country_dst = rng.choice(["PL", "DE", "CZ", "GB", "UA"])
+                    account_src, account_dst = rng.sample(account_ids, 2)
+                    country_src = "PL"
+                    country_dst = "PL"
+                    channel = rng.choice(
+                        ["mobile", "www"]
+                        if kind == "blik"
+                        else ["mobile", "www", "branch"]
+                    )
 
                 amount = Decimal(str(round(rng.uniform(10, 5000), 2)))
                 cur.execute(
                     """
                     INSERT INTO transactions (
-                        occurred_at, account_src, account_dst, country_dst,
-                        amount, currency, channel, kind
+                        run_id, occurred_at, account_src, account_dst,
+                        country_src, country_dst, amount, currency, channel, kind
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
+                        run_id,
                         occurred_at,
                         account_src,
-                        dst_id,
+                        account_dst,
+                        country_src,
                         country_dst,
                         amount,
                         "PLN",
-                        rng.choice(["mobile", "www", "atm", "branch"]),
+                        channel,
                         kind,
                     ),
                 )
