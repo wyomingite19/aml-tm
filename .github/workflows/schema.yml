@@ -5,6 +5,7 @@ on:
     paths:
       - 'infra/**'
       - 'generator/**'
+      - 'notebooks/**'
       - 'tests/**'
       - '.github/workflows/schema.yml'
   push:
@@ -12,6 +13,7 @@ on:
     paths:
       - 'infra/**'
       - 'generator/**'
+      - 'notebooks/**'
       - 'tests/**'
       - '.github/workflows/schema.yml'
 
@@ -43,10 +45,12 @@ jobs:
         run: python -m pip install --quiet 'numpy>=1.26,<3' pytest
       - name: Run generator tests
         run: python -m pytest tests -q
-      - name: Compile generator scripts
+      - name: Compile Python sources
         run: |
           python3 -m py_compile generator/populate.py
           python3 -m py_compile generator/background.py
+          python3 -m py_compile notebooks/d8_end_to_end_skeleton.py
+          python3 -m py_compile notebooks/d8_evaluator_empty_run.py
       - name: Apply migrations and run verification
         env:
           PGPASSWORD: postgres
