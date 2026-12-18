@@ -1,0 +1,45 @@
+name: schema
+
+on:
+  pull_request:
+    paths:
+      - 'infra/**'
+      - 'generator/populate.py'
+      - '.github/workflows/schema.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'infra/**'
+      - 'generator/populate.py'
+      - '.github/workflows/schema.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: aml
+        ports:
+          - '5432:5432'
+        options: >-
+          --health-cmd "pg_isready -U postgres -d aml"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile compatibility smoke script
+        run: python3 -m py_compile generator/populate.py
+      - name: Apply migrations and run verification
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h 127.0.0.1 -U postgres -d aml -v ON_ERROR_STOP=1 -f infra/migrations/001_init.sql
+          psql -h 127.0.0.1 -U postgres -d aml -v ON_ERROR_STOP=1 -f infra/migrations/002_run_scope.sql
+          psql -h 127.0.0.1 -U postgres -d aml -v ON_ERROR_STOP=1 -f infra/migrations/002_verify.sql
