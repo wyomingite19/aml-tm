@@ -4,13 +4,15 @@ on:
   pull_request:
     paths:
       - 'infra/**'
-      - 'generator/populate.py'
+      - 'generator/**'
+      - 'tests/**'
       - '.github/workflows/schema.yml'
   push:
     branches: [main]
     paths:
       - 'infra/**'
-      - 'generator/populate.py'
+      - 'generator/**'
+      - 'tests/**'
       - '.github/workflows/schema.yml'
 
 permissions:
@@ -34,8 +36,17 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
-      - name: Compile compatibility smoke script
-        run: python3 -m py_compile generator/populate.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install generator test dependencies
+        run: python -m pip install --quiet 'numpy>=1.26,<3' pytest
+      - name: Run generator tests
+        run: python -m pytest tests -q
+      - name: Compile generator scripts
+        run: |
+          python3 -m py_compile generator/populate.py
+          python3 -m py_compile generator/background.py
       - name: Apply migrations and run verification
         env:
           PGPASSWORD: postgres
