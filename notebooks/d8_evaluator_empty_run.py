@@ -20,15 +20,17 @@ import psycopg
 from psycopg.rows import dict_row
 
 dbutils.widgets.text("db_host", "34.116.133.72", "Cloud SQL public IP")
-dbutils.widgets.text("db_password", "", "thesis_eval (evaluator) password")
-dbutils.widgets.text("run_id", "", "D8 active background run_id")
-dbutils.widgets.text("alert_id", "", "D8 probe alert_id")
+dbutils.widgets.text("run_id", "2", "D8 active background run_id")
+dbutils.widgets.text("alert_id", "1", "D8 probe alert_id")
 
 DB_HOST = dbutils.widgets.get("db_host")
-DB_PASSWORD = dbutils.widgets.get("db_password")
+DB_PASSWORD = dbutils.secrets.get(
+    scope="aml-tm",
+    key="thesis_eval_db_password"
+)
 RUN_ID_TEXT = dbutils.widgets.get("run_id")
 ALERT_ID_TEXT = dbutils.widgets.get("alert_id")
-assert DB_PASSWORD, "Set the db_password widget before running."
+assert DB_PASSWORD, "Secret thesis_eval_db_password is empty"
 assert RUN_ID_TEXT and ALERT_ID_TEXT, "Set both run_id and alert_id widgets."
 RUN_ID = int(RUN_ID_TEXT)
 ALERT_ID = int(ALERT_ID_TEXT)

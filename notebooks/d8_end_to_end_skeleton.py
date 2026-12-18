@@ -22,11 +22,13 @@ import psycopg
 from psycopg.rows import dict_row
 
 dbutils.widgets.text("db_host", "34.116.133.72", "Cloud SQL public IP")
-dbutils.widgets.text("db_password", "", "thesis (detector) password")
 
 DB_HOST = dbutils.widgets.get("db_host")
-DB_PASSWORD = dbutils.widgets.get("db_password")
-assert DB_PASSWORD, "Set the db_password widget before running."
+DB_PASSWORD = dbutils.secrets.get(
+    scope="aml-tm",
+    key="thesis_db_password"
+)
+assert DB_PASSWORD, "Secret thesis_db_password is empty"
 
 
 def connect(user, password):

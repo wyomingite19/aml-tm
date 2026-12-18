@@ -34,8 +34,10 @@ The milestone passes when all of these are true:
 
 1. **Environment: Databricks workspace `aml-tm-ws`, cluster `aml-dev`.** Update
    the Git folder or import `notebooks/d8_end_to_end_skeleton.py`, attach the
-   notebook to `aml-dev`, set `db_host` and the `thesis` password widget, then
-   run all cells. Do not paste the password into chat or source code.
+   notebook to `aml-dev`, set `db_host`, then run all cells. The notebook reads
+   the detector password from scope `aml-tm`, key `thesis_db_password`; create
+   that key once through Databricks UI/SDK before the first run. Do not paste
+   the password into chat, source code, or widgets.
 2. **Environment: same Databricks notebook.** Confirm `CONNECT OK`, `WRITE OK`,
    the persisted read-back, and `ANTI-LEAK OK`. Save the printed `D8_IDS` values:
    `run_id`, `alert_id`, `investigation_id`, and `window_start`.
@@ -47,8 +49,9 @@ The milestone passes when all of these are true:
 
 1. **Environment: Databricks workspace `aml-tm-ws`, cluster `aml-dev`.** Open
    `notebooks/d8_evaluator_empty_run.py`, attach it to `aml-dev`, set `db_host`,
-   the `thesis_eval` password, `run_id`, and `alert_id` widgets, then run all
-   cells.
+   `run_id`, and `alert_id`, then run all cells. The notebook reads the evaluator
+   password from scope `aml-tm`, key `thesis_eval_db_password`. Do not paste the
+   password into chat, source code, or widgets.
 2. **Environment: same Databricks notebook.** Confirm `ALERT LINK OK`,
    `WORKLOAD OK`, `METRICS DRY-RUN OK`, and `D8 EVALUATOR CHAIN OK`. The metrics
    transaction is rolled back deliberately. A consumed `metric_id` sequence value
