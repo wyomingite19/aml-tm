@@ -61,7 +61,8 @@ The milestone passes when all of these are true:
 ## 4. If the database connection fails
 
 1. **Environment: Databricks `aml-dev` web terminal.** Run
-   `%sh curl -s https://checkip.amazonaws.com` and record the cluster egress IP.
+   `curl -s https://checkip.amazonaws.com` and record the cluster egress IP.
+   In a notebook cell, use `%sh curl -s https://checkip.amazonaws.com` instead.
    A psycopg timeout can mean that this IP is missing from the Cloud SQL
    authorized networks.
 2. **Environment: gcloud or Cloud Shell.** Compare that IP with the authorized
@@ -72,25 +73,50 @@ The milestone passes when all of these are true:
 ## 5. Remove the probe rows
 
 1. **Environment: Cloud SQL Studio, instance `aml-db`, database `aml`, user
-   `postgres`.** Replace both placeholders with the saved `D8_IDS` values and run
-   the following as one transaction. The alert must be deleted before its
-   investigation because of the foreign key.
+   `postgres`.** Replace `<RUN_ID>` and run this read-only check first:
+
+   ```sql
+   SELECT a.alert_id, a.investigation_id, a.run_id,
+          a.account_id, a.window_start
+   FROM alerts a
+   JOIN investigations i
+     ON i.run_id = a.run_id
+    AND i.investigation_id = a.investigation_id
+   WHERE a.run_id = <RUN_ID>
+     AND a.reason LIKE 'd8-skeleton:%'
+     AND i.rationale LIKE 'd8-skeleton:%';
+   ```
+
+   Require exactly one row and save all five values. If the query returns zero
+   or multiple rows, stop and inspect instead of deleting.
+
+2. **Environment: same Cloud SQL Studio connection.** Replace every placeholder
+   with the saved values, then run the deletes without committing yet. The alert
+   must be deleted before its investigation because of the foreign key.
 
    ```sql
    BEGIN;
 
    DELETE FROM alerts
    WHERE alert_id = <ALERT_ID>
-     AND reason LIKE 'd8-skeleton:%';
+     AND investigation_id = <INVESTIGATION_ID>
+     AND run_id = <RUN_ID>
+     AND account_id = <ACCOUNT_ID>
+     AND window_start = DATE '<WINDOW_START>'
+     AND reason LIKE 'd8-skeleton:%'
+   RETURNING alert_id;
 
    DELETE FROM investigations
    WHERE investigation_id = <INVESTIGATION_ID>
-     AND rationale LIKE 'd8-skeleton:%';
-
-   COMMIT;
+     AND run_id = <RUN_ID>
+     AND rationale LIKE 'd8-skeleton:%'
+   RETURNING investigation_id;
    ```
 
-2. **Environment: Cloud SQL Studio, same connection.** Confirm both counts are
+   Each `RETURNING` clause must return exactly one expected ID. Only then run
+   `COMMIT;`; otherwise run `ROLLBACK;` and stop.
+
+3. **Environment: Cloud SQL Studio, same connection.** Confirm both counts are
    zero. Do not truncate or deactivate the background run or its data.
 
    ```sql

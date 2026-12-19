@@ -10,7 +10,7 @@ Apply `infra/migrations/002_run_scope.sql` as `postgres` before running these sc
 
 The old unscoped insert statements are intentionally incompatible with `002`: they cannot silently contaminate an experimental run.
 
-## Background generator (D5, `background.py`)
+## Background generator (D5, `background.py`, `background-002`)
 
 Generates the legitimate background only: customers, accounts and transactions. Laundering typologies (T1–T4), `cases` and `tx_labels` come in a later milestone; this script never writes them.
 
@@ -19,6 +19,8 @@ Generates the legitimate background only: customers, accounts and transactions. 
 - Lognormal amount distributions per owner type and kind; 8% of transfers/blik leave to an external account, 4% arrive from one (mostly PL, a few foreign jurisdictions).
 - `customers.profile_json` carries pre-calibrated aggregates (median monthly turnover, amount distribution, channel mix, counterparties, employer, recurring charges); `accounts.dormant` marks ~4–8% of person/SME accounts. History before the window exists only as these attributes, never as backfilled transactions.
 - Deterministic: one `numpy` PCG64 generator seeded from `config.simulation.seed_bg`, fixed generation order. The same code, config and `--scale` always produce the same dataset; `runs.background_hash` is a SHA-256 over a canonical serialization that deliberately excludes database-assigned ids.
+- Hash compatibility (`background-002`): database runs map database-assigned account ids back to ordinal positions before hashing. Insert values still use database ids, so `--dry-run` and a DB run with the same code, config and scale produce comparable hashes.
+- Progress: during a DB load, a message is printed after every 5,000-transaction flush and after the final batch.
 - Guards: refuses to run when `transactions` already contain rows or when another run is active. The whole load is one transaction: on failure everything rolls back, including the `runs` row.
 
 ### Run
@@ -38,7 +40,7 @@ python background.py --dry-run --scale 0.1
 
 ### Tests
 
-`tests/test_background.py` covers determinism (hash equality and seed sensitivity), window bounds, channel mix, the `002` direction constraints, daily volume range and profile structure. No database needed. Run from the repo root with `python -m pytest tests -q` (requires `numpy`).
+`tests/test_background.py` covers determinism (hash equality and seed sensitivity), window bounds, channel mix, the `002` direction constraints, daily volume range, profile structure, DB-id/hash equivalence and flush progress logging. No database needed. Run from the repo root with `python -m pytest tests -q` (requires `numpy`).
 
 ## Required environment variables
 

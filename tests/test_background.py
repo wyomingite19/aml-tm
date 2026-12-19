@@ -5,7 +5,11 @@ code path the DB run uses (PCG64(seed_bg), fixed generation order).
 """
 
 import datetime as dt
+import hashlib
+import io
 import sys
+import time
+from contextlib import redirect_stdout
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -153,3 +157,44 @@ def test_dormant_flag_is_sparse():
     _, accounts, _ = _generate(0.01)
     dormant = sum(1 for a in accounts if a.dormant)
     assert 0.01 < dormant / len(accounts) < 0.10
+
+
+def test_db_id_mapping_preserves_offline_hash():
+    """DB-assigned account ids must not change the canonical background hash."""
+    scale = 0.002
+    expected = bg.generate_offline(SIM, scale)
+    rng = np.random.Generator(np.random.PCG64(SIM["seed_bg"]))
+    customers, accounts = bg.generate_population(SIM, scale, rng)
+    db_account_ids = [10_000 + i * 17 for i in range(len(accounts))]
+    account_ordinals = {
+        account_id: ordinal for ordinal, account_id in enumerate(db_account_ids)
+    }
+    segments = [customers[a.customer_index].type for a in accounts]
+
+    hasher = hashlib.sha256()
+    for i, customer in enumerate(customers):
+        hasher.update(bg.customer_line(i, customer).encode())
+    for i, account in enumerate(accounts):
+        hasher.update(bg.account_line(i, account, account.customer_index).encode())
+    for tx in bg.iter_transactions(SIM, scale, rng, db_account_ids, segments):
+        # Insert values still use DB ids; only the hash uses ordinal positions.
+        assert tx.account_src is None or tx.account_src in account_ordinals
+        assert tx.account_dst is None or tx.account_dst in account_ordinals
+        hasher.update(bg.tx_line(tx, account_ordinals).encode())
+
+    assert hasher.hexdigest() == expected["background_hash"]
+
+
+def test_flush_transaction_batch_prints_progress():
+    class FakeCursor:
+        def executemany(self, sql, batch):
+            self.batch = batch
+
+    cursor = FakeCursor()
+    output = io.StringIO()
+    batch = [tuple(range(10))]
+    with redirect_stdout(output):
+        bg._flush_transaction_batch(cursor, 7, batch, 5000, time.monotonic())
+
+    assert cursor.batch == batch
+    assert "run_id=7: flushed 5000 transactions" in output.getvalue()

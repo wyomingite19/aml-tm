@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
-GENERATOR_VERSION = "background-001"
+GENERATOR_VERSION = "background-002"
 
 # ---------------------------------------------------------------------------
 # Full-scale calibration targets (scale = 1.0), per infra/design/run-scope.md.
@@ -375,9 +375,24 @@ def account_line(ordinal: int, a: Account, customer_ordinal: int) -> str:
     return f"A|{ordinal}|{customer_ordinal}|{a.opened_at.isoformat()}|{int(a.dormant)}"
 
 
-def tx_line(t: Tx) -> str:
+def tx_line(t: Tx, account_ordinals: dict[int, int] | None = None) -> str:
+    """Serialize a transaction using ordinal account positions for hashing.
+
+    Offline generation already uses ordinal ids. Database runs pass a mapping
+    from database-assigned ids to those same ordinal positions; insert values
+    remain unchanged and still use the database ids.
+    """
+    account_src = t.account_src
+    account_dst = t.account_dst
+    if account_ordinals is not None:
+        account_src = (
+            None if account_src is None else account_ordinals[account_src]
+        )
+        account_dst = (
+            None if account_dst is None else account_ordinals[account_dst]
+        )
     return (
-        f"T|{t.occurred_at.isoformat()}|{t.account_src}|{t.account_dst}|"
+        f"T|{t.occurred_at.isoformat()}|{account_src}|{account_dst}|"
         f"{t.country_src}|{t.country_dst}|{t.amount}|{t.currency}|{t.channel}|{t.kind}"
     )
 
@@ -500,6 +515,9 @@ def run_db(scale: float | None) -> dict:
                 (len(accounts),),
             )
             account_ids = list(cur.fetchone()[0])
+            account_ordinals = {
+                account_id: ordinal for ordinal, account_id in enumerate(account_ids)
+            }
 
             hasher = hashlib.sha256()
             cur.executemany(
@@ -542,7 +560,7 @@ def run_db(scale: float | None) -> dict:
             batch: list[tuple] = []
             flush_at = 5000
             for t in iter_transactions(sim, effective_scale, rng, account_ids, segments):
-                hasher.update(tx_line(t).encode())
+                hasher.update(tx_line(t, account_ordinals).encode())
                 batch.append(
                     (
                         run_id, t.occurred_at, t.account_src, t.account_dst,
@@ -552,10 +570,10 @@ def run_db(scale: float | None) -> dict:
                 )
                 n_tx += 1
                 if len(batch) >= flush_at:
-                    _insert_transactions(cur, batch)
+                    _flush_transaction_batch(cur, run_id, batch, n_tx, started)
                     batch = []
             if batch:
-                _insert_transactions(cur, batch)
+                _flush_transaction_batch(cur, run_id, batch, n_tx, started)
 
             duration = round(time.monotonic() - started, 1)
             background_hash = hasher.hexdigest()
@@ -601,6 +619,17 @@ def _insert_transactions(cur, batch: list[tuple]) -> None:
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         batch,
+    )
+
+
+def _flush_transaction_batch(
+    cur, run_id: int, batch: list[tuple], total: int, started: float
+) -> None:
+    _insert_transactions(cur, batch)
+    elapsed = time.monotonic() - started
+    print(
+        f"run_id={run_id}: flushed {total} transactions ({elapsed:.1f}s elapsed)",
+        flush=True,
     )
 
 
