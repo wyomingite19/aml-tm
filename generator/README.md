@@ -1,60 +1,56 @@
 # Generator skeleton
 
-`populate.py` is a **compatibility smoke test**, not the calibrated background generator. It uses the `thesis_loader` role, reads the `simulation` row from `config`, and inserts one explicitly active `generator_smoke` run with customers, accounts, and transactions. Laundering cases and `tx_labels` are intentionally not implemented yet.
+`populate.py` is a **compatibility smoke test**, not the calibrated background generator. It uses the `thesis_loader` role, reads the `simulation` row from `config`, and inserts one explicitly active `generator_smoke` run with customers, accounts, and transactions. Laundering cases and `tx_labels` are intentionally not implemented.
 
-`background.py` is the **calibrated background generator** (milestone D5). See the next section.
+`background.py` is the **calibrated background generator** (version `background-003`, v3 contract). See the next section.
 
 ## Schema prerequisite
 
-Apply `infra/migrations/002_run_scope.sql` as `postgres` before running these scripts. Then run `infra/migrations/002_verify.sql`. Migration `002` adds mandatory `run_id` scope, active-run guards, explicit transaction direction, Europe/Warsaw evaluation windows, and sanitized detector views. Its precheck refuses to run if run-scoped tables contain rows; it does not delete data.
+Apply `infra/migrations/002_run_scope.sql`, then `infra/migrations/003_overlay_ready.sql` as `postgres`, and run the matching verifiers. `003` adds the v3 run contract (dual scales, config snapshots, immutability guards, `case_transactions`, `location_id`, run-scoped views). `background-003` inserts v3 runs and cannot run against a bare `002` schema.
 
-The old unscoped insert statements are intentionally incompatible with `002`: they cannot silently contaminate an experimental run.
+## Background generator (`background.py`, `background-003`)
 
-## Background generator (D5, `background.py`, `background-002`)
+Generates the legitimate background only. Laundering typologies (T1-T4), `cases` and `tx_labels` are out of scope; this script never writes them.
 
-Generates the legitimate background only: customers, accounts and transactions. Laundering typologies (T1–T4), `cases` and `tx_labels` come in a later milestone; this script never writes them.
+- Dual scale: `--population-scale` and `--transaction-scale` are separate (defaults: config `benchmark_population_scale` = 1.0, `benchmark_transaction_scale` = 0.1). A single `--scale` is rejected as ambiguous. Both scales are recorded in `runs.config_snapshot` and `runs.details_json`; the legacy `runs.scale` column stays NULL.
+- Temporal validity: no transaction before `accounts.opened_at`; dormant accounts generate no activity as src, dst or cash endpoint but stay in the prevalence denominator; `dormant_reactivation_rate` (5%) of dormant accounts get one legitimate reactivation with no activity before the reactivation date. The reactivation date is deterministic generation metadata (recoverable by identical regeneration) and is not a new accounts column.
+- Six legal cohorts: standard, own_accounts (explicit own-account transfers, jointly sampled same-day pairs), cash_business (deposit-heavy), payment_aggregator (bounded fan-in), international_trader (external 50%, non-PL 19%), legal_spv (clean bounded SPVs: transfers only, at most one transaction per account per day, at most `shell_max_distinct_counterparties` in [1,4] distinct counterparties, no external legs). Cohort tags live only in `customers.profile_json.legal_cohort`, never in labels or detector-visible views.
+- Country calibration: explicit non-PL share (1.5%) and negative high-risk share (0.1%) among transfer/BLIK, with cohort weights; the high-risk country list is config data (`config.high_risk_countries`), never hard-coded in the generator.
+- Locations: `location_id` only for atm/branch (NULL for mobile/www), home-location clustering per account (branch 1-3, atm 1-2 ids), and timestamps avoid the Europe/Warsaw DST fallback hour (2026-10-25 02:00-02:59) plus `excluded_local_hours`.
+- Strict config validation: the effective v3 snapshot requires all blocks (`simulation`, `thresholds`, `high_risk_countries`, `background_calibration`) with every generation-critical key; legacy `simulation.benchmark_purpose` is rejected. Production reads the blocks from the `config` table; `--dry-run` uses documented defaults.
+- Volume: 17,000-22,000 tx/day at full transaction scale; shortfalls from eligibility refusals are measured (`volume_metrics.attempts`) and strict by default (`--allow-shortfall` to record instead of fail).
+- Runs insert per the 003 contract: `config_snapshot` (v3), `config_hash` (SHA-256 of the effective snapshot), `code_commit` (required, 40-hex via `AML_CODE_COMMIT` or `--code-commit`), `generator_version`, `is_legacy_no_snapshot=false`, `scenario='background'`, `details_json.run_purpose` in {calibration, performance_benchmark}; `is_benchmark` follows the purpose, never the scales.
+- `background_hash` format `aml-tm-background-v3`: SHA-256 over canonical C|A|T lines using ordinal account positions; DB runs map database ids back to ordinals before hashing, so `--dry-run` and a DB run with identical code, config and scales produce comparable hashes.
+- Deterministic: one numpy PCG64 generator seeded from `simulation.seed_bg`, fixed generation order.
+- Progress: a message after every 5,000-transaction flush.
+- Guards: refuses when `transactions` contain rows or another run is active; the whole load is one transaction.
 
-- Population at `--scale 1.0`: ~17,000 persons, ~1,700 SMEs, 50–100 shell companies; ~1.25 accounts per person, 1–3 per SME.
-- Transactions: 17,000–22,000/day at full scale (calibrated to the ING baseline), channel mix mobile 60 / www 20 / atm 10 / branch 10; cash operations only via atm/branch, blik only mobile/www, per the `002` direction CHECK.
-- Lognormal amount distributions per owner type and kind; 8% of transfers/blik leave to an external account, 4% arrive from one (mostly PL, a few foreign jurisdictions).
-- `customers.profile_json` carries pre-calibrated aggregates (median monthly turnover, amount distribution, channel mix, counterparties, employer, recurring charges); `accounts.dormant` marks ~4–8% of person/SME accounts. History before the window exists only as these attributes, never as backfilled transactions.
-- Deterministic: one `numpy` PCG64 generator seeded from `config.simulation.seed_bg`, fixed generation order. The same code, config and `--scale` always produce the same dataset; `runs.background_hash` is a SHA-256 over a canonical serialization that deliberately excludes database-assigned ids.
-- Hash compatibility (`background-002`): database runs map database-assigned account ids back to ordinal positions before hashing. Insert values still use database ids, so `--dry-run` and a DB run with the same code, config and scale produce comparable hashes.
-- Progress: during a DB load, a message is printed after every 5,000-transaction flush and after the final batch.
-- Guards: refuses to run when `transactions` already contain rows or when another run is active. The whole load is one transaction: on failure everything rolls back, including the `runs` row.
+### Reconstruction note (2026-12-19)
+
+This `background-003` is a fresh reconstruction from the project verification log and the 003 v3 contract, not the original implementation. Recorded background-003 evidence (hash `9620f5e...`, counts 18,755/24,661/176,823, 27/27 tests) does not transfer. All offline tests and dry-runs must be regenerated before any `SEED_BG` freeze.
 
 ### Run
 
-Same environment variables as `populate.py` (`AML_DB_HOST`, `AML_DB_PASSWORD`, optional `AML_DB_NAME`, `AML_DB_USER`, `AML_DB_SSLMODE`). Run from an allowlisted network such as the `aml-dev` cluster:
-
 ```bash
 python -m pip install -r requirements.txt
-python background.py --scale 0.1   # default: config benchmark_transaction_scale
+python background.py --population-scale 1.0 --transaction-scale 0.1
+python background.py --dry-run --population-scale 1.0 --transaction-scale 0.1
 ```
 
-A database-free sanity check that prints counts, channel mix and the background hash:
-
-```bash
-python background.py --dry-run --scale 0.1
-```
+Environment: `AML_DB_HOST`, `AML_DB_PASSWORD`, `AML_CODE_COMMIT`; optional `AML_DB_NAME`, `AML_DB_USER`, `AML_DB_SSLMODE`, `AML_RUN_PURPOSE` (default `calibration`).
 
 ### Tests
 
-`tests/test_background.py` covers determinism (hash equality and seed sensitivity), window bounds, channel mix, the `002` direction constraints, daily volume range, profile structure, DB-id/hash equivalence and flush progress logging. No database needed. Run from the repo root with `python -m pytest tests -q` (requires `numpy`).
+`tests/test_background.py` (stdlib unittest; run `python tests/test_background.py`, requires `numpy`): config validation (missing blocks, legacy benchmark_purpose, shell bounds, country coherence), CLI scale handling, determinism and seed sensitivity, dual scales, DB-id offset invariance, temporal validity (pre-opening, dormancy, reactivations), cohorts (reconciliation, own-account pairs, SPV boundaries, employer), location/channel rules, home clustering, DST exclusion, external-leg direction, daily volume and shortfall modes, 11-column DB batch shape, purpose domain, positive Decimal amounts.
 
 ## Required environment variables
 
 - `AML_DB_HOST`: public IP or hostname of `aml-db`
 - `AML_DB_PASSWORD`: password for `thesis_loader`
-
-Optional:
-
-- `AML_DB_NAME` (default `aml`)
-- `AML_DB_USER` (default `thesis_loader`)
-- `AML_DB_SSLMODE` (default `require`)
+- `AML_CODE_COMMIT`: 40-hex commit this build corresponds to
 
 Do not commit passwords or put them in this repository.
 
-Only one run can be active. Both scripts refuse to start while another run is active. Before another run, archive the previous data and configuration, then explicitly deactivate and clean up the old run as `postgres`; do not use an unreviewed `TRUNCATE` as part of normal generation. Smoke and benchmark runs are not prevalence, detection-quality, or performance-benchmark results.
+Only one run can be active. Before another run, archive the previous data and configuration, then explicitly deactivate and clean up the old run as `postgres`. Smoke and background runs are not prevalence, detection-quality, or performance-benchmark results.
 
 See `infra/design/run-scope.md` for the frozen window, prevalence, benchmark, reproducibility, and anti-leak decisions.
