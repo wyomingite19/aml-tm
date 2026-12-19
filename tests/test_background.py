@@ -7,6 +7,7 @@ coverage description. Requires numpy. NOT RUN in the reconstruction sandbox
     python tests/test_background.py
 """
 
+import copy
 import datetime as dt
 import io
 import sys
@@ -19,20 +20,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "generator"))
 import background as bg  # noqa: E402
 
 
-def small_config(pop_scale=0.05, tx_scale=0.05):
-    config = {
-        "config_schema_version": 3,
-        "simulation": dict(bg.DEFAULT_CONFIG["simulation"]),
-        "thresholds": dict(bg.DEFAULT_CONFIG["thresholds"]),
-        "high_risk_countries": dict(bg.DEFAULT_CONFIG["high_risk_countries"]),
-        "background_calibration": dict(bg.DEFAULT_CONFIG["background_calibration"]),
-    }
+def small_config(pop_scale=0.03, tx_scale=0.01):
+    config = copy.deepcopy(bg.DEFAULT_CONFIG)
     config["simulation"]["benchmark_population_scale"] = pop_scale
     config["simulation"]["benchmark_transaction_scale"] = tx_scale
     return config
 
 
-def generate(config, pop=0.05, txs=0.05, strict=True):
+def generate(config, pop=0.03, txs=0.01, strict=True):
     return bg.generate_offline(config, pop, txs, strict=strict)
 
 
@@ -44,10 +39,29 @@ class ConfigValidationTests(unittest.TestCase):
             bg.validate_config(config)
 
     def test_legacy_benchmark_purpose_rejected(self):
+        for value in ("performance_only", None):
+            config = small_config()
+            config["simulation"]["benchmark_purpose"] = value
+            with self.assertRaises(bg.ConfigError):
+                bg.validate_config(config)
+
+    def test_schema_version_must_be_three(self):
         config = small_config()
-        config["simulation"]["benchmark_purpose"] = "performance_only"
+        config["config_schema_version"] = 2
         with self.assertRaises(bg.ConfigError):
             bg.validate_config(config)
+
+    def test_default_high_risk_snapshot_is_exact_and_unique(self):
+        config = bg.validate_config(small_config())
+        codes = config["high_risk_countries"]["codes"]
+        expected = {
+            "AF", "DZ", "AO", "BO", "VG", "CM", "CI", "KP", "CD", "HT",
+            "IR", "KE", "LA", "LB", "MC", "MM", "NA", "NP", "RU", "SS",
+            "SY", "TT", "VU", "VE", "VN", "YE",
+        }
+        self.assertEqual(len(codes), 26)
+        self.assertEqual(set(codes), expected)
+        self.assertEqual(len(set(codes)), len(codes))
 
     def test_shell_counterparties_must_be_below_five(self):
         for value in (0, 5, 9):
@@ -92,6 +106,15 @@ class CliTests(unittest.TestCase):
         config = small_config(pop_scale=1.0, tx_scale=0.1)
         pop, txs = bg.effective_scales(config, 0.5, 0.02)
         self.assertEqual((pop, txs), (0.5, 0.02))
+
+    def test_effective_scales_are_written_without_mutating_input(self):
+        original = small_config(pop_scale=0.2, tx_scale=0.05)
+        config, pop, txs = bg.effective_config(original, 0.5, 0.02)
+        self.assertEqual((pop, txs), (0.5, 0.02))
+        self.assertEqual(config["simulation"]["benchmark_population_scale"], 0.5)
+        self.assertEqual(config["simulation"]["benchmark_transaction_scale"], 0.02)
+        self.assertEqual(original["simulation"]["benchmark_population_scale"], 0.2)
+        self.assertEqual(original["simulation"]["benchmark_transaction_scale"], 0.05)
 
 
 class DeterminismTests(unittest.TestCase):
@@ -151,9 +174,9 @@ class TemporalValidityTests(unittest.TestCase):
         import numpy as np
         rng = np.random.Generator(np.random.PCG64(
             int(bg_config["simulation"]["seed_bg"])))
-        customers, accounts = bg.generate_population(config, 0.05, rng)
+        customers, accounts = bg.generate_population(config, 0.03, rng)
         reactivated = set()
-        for t in bg.iter_transactions(config, 0.05, 0.05, rng, accounts, customers):
+        for t in bg.iter_transactions(config, 0.03, 0.01, rng, accounts, customers):
             for side in (t.account_src, t.account_dst):
                 if side is not None and accounts[side].reactivation_date is not None:
                     reactivated.add(side)
@@ -169,32 +192,38 @@ class CohortTests(unittest.TestCase):
         # both endpoints of a tx are counted; total is even-shaped and positive
         self.assertGreater(total, 0)
 
-    def test_own_account_pairs_share_customer(self):
+    def test_own_account_attempts_never_fall_back_cross_customer(self):
         import numpy as np
-        config = small_config()
+        config = small_config(pop_scale=0.05, tx_scale=0.02)
+        # At probability 1 every emitted non-cash leg sourced by this cohort
+        # must be an own-account pair; single-account attempts are redrawn.
+        config["background_calibration"]["own_account_transfer_probability"] = 1.0
+        config["background_calibration"]["payment_aggregator_fanin_probability"] = 0.0
         rng = np.random.Generator(np.random.PCG64(20261211))
         customers, accounts = bg.generate_population(config, 0.05, rng)
         own_pairs = 0
-        for t in bg.iter_transactions(config, 0.05, 0.05, rng, accounts, customers):
-            if (t.kind == "transfer" and t.account_src is not None
-                    and t.account_dst is not None):
-                src_owner = accounts[t.account_src].customer_index
-                dst_owner = accounts[t.account_dst].customer_index
-                if (customers[src_owner].cohort == "own_accounts"
-                        or customers[dst_owner].cohort == "own_accounts"):
-                    self.assertEqual(src_owner, dst_owner)
-                    own_pairs += 1
-        self.assertGreaterEqual(own_pairs, 0)  # structural, not distributional
+        for t in bg.iter_transactions(config, 0.05, 0.02, rng, accounts, customers):
+            if t.kind not in ("transfer", "blik") or t.account_src is None:
+                continue
+            src_owner = accounts[t.account_src].customer_index
+            if customers[src_owner].cohort != "own_accounts":
+                continue
+            self.assertIsNotNone(t.account_dst)
+            dst_owner = accounts[t.account_dst].customer_index
+            self.assertEqual(src_owner, dst_owner)
+            self.assertNotEqual(t.account_src, t.account_dst)
+            own_pairs += 1
+        self.assertGreater(own_pairs, 0)
 
     def test_legal_spv_boundaries(self):
         import numpy as np
         config = small_config()
         cal = config["background_calibration"]
         rng = np.random.Generator(np.random.PCG64(20261211))
-        customers, accounts = bg.generate_population(config, 0.05, rng)
+        customers, accounts = bg.generate_population(config, 0.03, rng)
         per_day = {}
         counterparties = {}
-        for t in bg.iter_transactions(config, 0.05, 0.05, rng, accounts, customers):
+        for t in bg.iter_transactions(config, 0.03, 0.01, rng, accounts, customers):
             for side in (t.account_src, t.account_dst):
                 if side is None:
                     continue
@@ -218,7 +247,7 @@ class CohortTests(unittest.TestCase):
         import numpy as np
         rng = np.random.Generator(np.random.PCG64(20261211))
         config = small_config()
-        customers, _ = bg.generate_population(config, 0.05, rng)
+        customers, _ = bg.generate_population(config, 0.03, rng)
         persons = [c for c in customers if c.type == "person"]
         self.assertTrue(persons)
         for c in persons[:50]:
@@ -230,8 +259,8 @@ class LocationAndTimeTests(unittest.TestCase):
         import numpy as np
         config = small_config()
         rng = np.random.Generator(np.random.PCG64(20261211))
-        customers, accounts = bg.generate_population(config, 0.05, rng)
-        for t in bg.iter_transactions(config, 0.05, 0.05, rng, accounts, customers):
+        customers, accounts = bg.generate_population(config, 0.03, rng)
+        for t in bg.iter_transactions(config, 0.03, 0.01, rng, accounts, customers):
             if t.channel in ("mobile", "www"):
                 self.assertIsNone(t.location_id)
             else:
@@ -243,9 +272,9 @@ class LocationAndTimeTests(unittest.TestCase):
         config = small_config()
         cal = config["background_calibration"]
         rng = np.random.Generator(np.random.PCG64(20261211))
-        customers, accounts = bg.generate_population(config, 0.05, rng)
+        customers, accounts = bg.generate_population(config, 0.03, rng)
         home = set(range(int(cal["home_branch_min"]), int(cal["home_branch_max"]) + 1))
-        for t in bg.iter_transactions(config, 0.05, 0.05, rng, accounts, customers):
+        for t in bg.iter_transactions(config, 0.03, 0.01, rng, accounts, customers):
             if t.channel == "branch" and t.account_dst is not None:
                 self.assertIn(t.location_id, home)
 
@@ -253,8 +282,8 @@ class LocationAndTimeTests(unittest.TestCase):
         import numpy as np
         config = small_config()
         rng = np.random.Generator(np.random.PCG64(20261211))
-        customers, accounts = bg.generate_population(config, 0.05, rng)
-        for t in bg.iter_transactions(config, 0.05, 0.05, rng, accounts, customers):
+        customers, accounts = bg.generate_population(config, 0.03, rng)
+        for t in bg.iter_transactions(config, 0.03, 0.01, rng, accounts, customers):
             if t.occurred_at.date() == dt.date(2026, 10, 25):
                 self.assertNotEqual(t.occurred_at.hour, 2)
             self.assertNotIn(t.occurred_at.hour, {2})
@@ -275,9 +304,9 @@ class VolumeTests(unittest.TestCase):
         import numpy as np
         config = small_config()
         rng = np.random.Generator(np.random.PCG64(20261211))
-        customers, accounts = bg.generate_population(config, 0.05, rng)
+        customers, accounts = bg.generate_population(config, 0.03, rng)
         per_day = {}
-        for t in bg.iter_transactions(config, 0.05, 0.05, rng, accounts, customers):
+        for t in bg.iter_transactions(config, 0.03, 0.01, rng, accounts, customers):
             per_day[t.occurred_at.date()] = per_day.get(t.occurred_at.date(), 0) + 1
         volume = bg.iter_transactions.last_volume
         self.assertGreater(volume["attempts"], 0)
@@ -304,6 +333,12 @@ class VolumeTests(unittest.TestCase):
 
 
 class DbContractTests(unittest.TestCase):
+    def test_db_account_endpoint_maps_ordinals_and_preserves_null(self):
+        account_ids = [1001, 2002]
+        self.assertEqual(bg.db_account_endpoint(account_ids, 0), 1001)
+        self.assertEqual(bg.db_account_endpoint(account_ids, 1), 2002)
+        self.assertIsNone(bg.db_account_endpoint(account_ids, None))
+
     def test_db_batch_is_exact_11_columns(self):
         class FakeCursor:
             def executemany(self, sql, batch):

@@ -30,7 +30,8 @@ validity, legal lookalike cohorts and explicit country shares, matching the
   details_json.run_purpose, never the scale values;
 - background_hash format aml-tm-background-v3: SHA-256 over canonical C|A|T
   lines using ordinal account positions, so dry-run and DB runs hash alike
-  (database ids are excluded; run_db maps ids to ordinals before hashing).
+  (database ids are excluded; run_db hashes ordinal endpoints before mapping
+  them to database ids for insertion).
 
 Determinism: one numpy PCG64 generator seeded from simulation.seed_bg, fixed
 generation order. Same code + same effective config + same dual scales =>
@@ -46,6 +47,7 @@ hashes must be regenerated before any freeze.
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -125,8 +127,8 @@ DST_FALLBACK_HOUR = 2
 
 # ---------------------------------------------------------------------------
 # Effective v3 configuration. Production reads all four blocks from the
-# config table; --dry-run uses DEFAULT_CONFIG (documented, unfrozen values).
-# The high-risk list is calibration data owned by config, not by this file.
+# config table; --dry-run uses this documented default snapshot. The default
+# high-risk list mirrors the reviewed config snapshot; production config wins.
 # ---------------------------------------------------------------------------
 DEFAULT_CONFIG = {
     "config_schema_version": 3,
@@ -151,16 +153,24 @@ DEFAULT_CONFIG = {
         "rounding_rule": "ceil_to_1000_pln",
         "reference_threshold_pln": 67000,
     },
-    # Provisional 26-jurisdiction negative list: calibration data requiring
-    # review before SEED_BG freeze; the generator never hard-codes it.
+    # EU list in force on 2026-12-19. C(2026) 8860, adopted on 2026-12-07,
+    # is excluded while it remains under scrutiny and not in force.
     "high_risk_countries": {
-        "legal_basis": "provisional-reconstruction",
+        "legal_basis": (
+            "Commission Delegated Regulation (EU) 2016/1675, "
+            "consolidated version 2026-01-29"
+        ),
         "valid_as_of": "2026-12-19",
         "snapshot_date": "2026-12-19",
-        "source": "config",
-        "codes": ["AF", "KP", "IR", "SY", "YE", "MM", "LB", "IQ", "LY", "SD",
-                  "SO", "SS", "SY", "TN", "TR", "UA", "AE", "PA", "JM", "BS",
-                  "VG", "KY", "GI", "MO", "KH", "NP"],
+        "source": (
+            "European Commission high-risk third countries table; "
+            "(EU) 2026/46 and (EU) 2026/83"
+        ),
+        "codes": [
+            "AF", "DZ", "AO", "BO", "VG", "CM", "CI", "KP", "CD", "HT",
+            "IR", "KE", "LA", "LB", "MC", "MM", "NA", "NP", "RU", "SS",
+            "SY", "TT", "VU", "VE", "VN", "YE",
+        ],
     },
     "background_calibration": {
         "dormant_reactivation_rate": 0.05,
@@ -230,6 +240,8 @@ class ConfigError(ValueError):
 
 def validate_config(config: dict) -> dict:
     """Strict validation of the effective v3 snapshot. Returns it unchanged."""
+    if config.get("config_schema_version") != 3:
+        raise ConfigError("config_schema_version must equal 3")
     for key in REQUIRED_TOP_KEYS:
         if key not in config or not isinstance(config.get(key), dict):
             raise ConfigError(f"missing top-level v3 snapshot block: {key}")
@@ -237,7 +249,7 @@ def validate_config(config: dict) -> dict:
     missing = REQUIRED_SIMULATION_KEYS - set(sim)
     if missing:
         raise ConfigError(f"incomplete simulation block, missing: {sorted(missing)}")
-    if sim.get("benchmark_purpose") is not None:
+    if "benchmark_purpose" in sim:
         raise ConfigError("legacy simulation.benchmark_purpose is rejected in v3")
     if sim["window_end_inclusive"] is not True:
         raise ConfigError("v3 requires window_end_inclusive=true")
@@ -572,17 +584,20 @@ def iter_transactions(config: dict, population_scale: float, transaction_scale: 
         date = window_start + dt.timedelta(days=day)
         # Eligibility: opened_at <= date; dormant accounts inactive unless
         # legitimately reactivated on/before date (then active from that day).
-        eligible = []
+        eligible_all = []
         for i, a in enumerate(accounts):
             if a.opened_at > date:
                 continue
             if a.dormant:
                 if i in reactivated and accounts[i].reactivation_date <= date:
-                    eligible.append(i)
+                    eligible_all.append(i)
                 continue
-            eligible.append(i)
-        if not eligible:
+            eligible_all.append(i)
+        if not eligible_all:
             continue
+        # SPV accounts stay out of the general pool; only _spv_transaction
+        # may select them, and their counterparty sets persist across days.
+        eligible = [i for i in eligible_all if cohorts[i] != "legal_spv"]
         target = max(0, round(int(rng.integers(TX_PER_DAY_MIN, TX_PER_DAY_MAX + 1))
                               * transaction_scale))
         target_total += target
@@ -590,13 +605,18 @@ def iter_transactions(config: dict, population_scale: float, transaction_scale: 
                          dormant={i for i, a in enumerate(accounts) if a.dormant
                                   and not (i in reactivated
                                            and a.reactivation_date <= date)},
-                         shell_accounts=[i for i in shell_ordinals if i in eligible],
-                         shell_used_today=set(), shell_counterparties={})
-        # Draw all kinds first so cohort routing sees the daily mix.
+                         shell_accounts=[i for i in shell_ordinals if i in eligible_all],
+                         shell_used_today=set(), shell_counterparties=shell_cp)
+        # Draw until the daily target is met: a failed attempt is redrawn
+        # (bounded) and every draw counts in volume_metrics.attempts.
         for _ in range(target):
-            attempts_total += 1
-            tx = _attempt_transaction(config, rng, state, accounts, customers,
-                                      cohorts, excluded, tz, date)
+            tx = None
+            for _try in range(8):
+                attempts_total += 1
+                tx = _attempt_transaction(config, rng, state, accounts, customers,
+                                          cohorts, excluded, tz, date)
+                if tx is not None:
+                    break
             if tx is not None:
                 produced_total += 1
                 yield tx
@@ -660,11 +680,11 @@ def _attempt_transaction(config, rng, state: DayState, accounts, customers,
     cohort = cohorts[acct]
     a = accounts[acct]
     home = a.home_branch if channel == "branch" else a.home_atm
+    location = _locations_for(kind, channel, config, home, rng)
     if kind in ("cash_deposit", "cash_withdrawal"):
         # Cash-intensive businesses prefer deposits.
         if cohort == "cash_business" and float(rng.random()) > 0.7:
             kind = "cash_deposit"
-        location = _locations_for("cash", channel, config, home, rng)
         amount = _amount(rng, ("cash", kind))
         if kind == "cash_deposit":
             return Tx(occurred, None, acct, None, None, amount, "PLN", channel, kind, location)
@@ -675,20 +695,19 @@ def _attempt_transaction(config, rng, state: DayState, accounts, customers,
             cal["payment_aggregator_fanin_probability"]):
         dst = acct
         src = _pick_eligible(rng, state)
-        while src == dst:
+        tries = 0
+        while src == dst and tries < 8:
             src = _pick_eligible(rng, state)
-            if src is None:
-                return None
+            tries += 1
+        if src is None or src == dst:
+            return None
         return Tx(occurred, src, dst, "PL", "PL",
-                  _amount(rng, ("company", kind)), "PLN", channel, kind, None)
+                  _amount(rng, ("company", kind)), "PLN", channel, kind, location)
 
     if cohort == "own_accounts" and float(rng.random()) < float(
             cal["own_account_transfer_probability"]):
-        # Own-account transfer: jointly sampled same-day eligible pair.
-        other = _pick_eligible(rng, state)
-        if other is None or other == acct:
-            return None
-        # Same customer check: pick a second account of the same customer.
+        # An own-account attempt never falls back to a cross-customer leg.
+        # The sibling must be eligible on the same day and distinct from src.
         siblings = [i for i in state.eligible
                     if accounts[i].customer_index == accounts[acct].customer_index
                     and i != acct]
@@ -696,19 +715,19 @@ def _attempt_transaction(config, rng, state: DayState, accounts, customers,
             return None
         dst = siblings[int(rng.integers(0, len(siblings)))]
         return Tx(occurred, acct, dst, "PL", "PL",
-                  _amount(rng, ("person", kind)), "PLN", channel, kind, None)
+                  _amount(rng, ("person", kind)), "PLN", channel, kind, location)
 
     external, csrc, cdst = _country_pair(rng, config, cohort, kind)
     if external:
         # No external incoming leg for anyone; external out only.
         amount = _amount(rng, ("company" if cohort != "standard" else "person", kind))
-        return Tx(occurred, acct, None, csrc, cdst, amount, "PLN", channel, kind, None)
+        return Tx(occurred, acct, None, csrc, cdst, amount, "PLN", channel, kind, location)
     dst = _pick_eligible(rng, state)
     if dst is None or dst == acct:
         return None
     key = ("person" if customers[accounts[acct].customer_index].type == "person"
            else "company", kind)
-    return Tx(occurred, acct, dst, "PL", "PL", _amount(rng, key), "PLN", channel, kind, None)
+    return Tx(occurred, acct, dst, "PL", "PL", _amount(rng, key), "PLN", channel, kind, location)
 
 
 def _spv_transaction(rng, config, state, src, accounts, customers, cohorts,
@@ -722,7 +741,9 @@ def _spv_transaction(rng, config, state, src, accounts, customers, cohorts,
         return None
     existing = state.shell_counterparties.get(src, set())
     if len(existing) >= max_cp:
-        candidates = sorted(existing)
+        candidates = [i for i in candidates if i in existing]
+    if not candidates:
+        return None
     dst = candidates[int(rng.integers(0, len(candidates)))]
     state.shell_counterparties.setdefault(src, set()).add(dst)
     hour = int(rng.choice(24, p=HOUR_WEIGHTS))
@@ -761,10 +782,16 @@ def tx_line(t: Tx, account_ordinals: dict[int, int] | None = None) -> str:
     )
 
 
+def db_account_endpoint(account_ids: list[int], ordinal: int | None) -> int | None:
+    """Map a generation ordinal to its DB id; external endpoints stay NULL."""
+    return None if ordinal is None else account_ids[ordinal]
+
+
 def generate_offline(config: dict, population_scale: float,
                      transaction_scale: float, strict: bool = True) -> dict:
     """Full deterministic generation without any database."""
-    config = validate_config(config)
+    config, population_scale, transaction_scale = effective_config(
+        config, population_scale, transaction_scale)
     rng = np.random.Generator(np.random.PCG64(int(config["simulation"]["seed_bg"])))
     customers, accounts = generate_population(config, population_scale, rng)
     hasher = hashlib.sha256()
@@ -869,6 +896,15 @@ def effective_scales(config: dict, population_scale, transaction_scale):
     return pop, tx
 
 
+def effective_config(config: dict, population_scale=None, transaction_scale=None):
+    """Return a validated deep copy whose snapshot stores the effective scales."""
+    config = validate_config(copy.deepcopy(config))
+    pop, txs = effective_scales(config, population_scale, transaction_scale)
+    config["simulation"]["benchmark_population_scale"] = pop
+    config["simulation"]["benchmark_transaction_scale"] = txs
+    return validate_config(config), pop, txs
+
+
 def run_db(population_scale, transaction_scale, strict=True, code_commit=None) -> dict:
     import psycopg
     from psycopg.types.json import Jsonb
@@ -900,8 +936,8 @@ def run_db(population_scale, transaction_scale, strict=True, code_commit=None) -
                 if block is None:
                     raise SystemExit(f"config block '{key}' not found; required by background-003")
                 config[key] = block[0]
-            config = validate_config(config)
-            pop, txs = effective_scales(config, population_scale, transaction_scale)
+            config, pop, txs = effective_config(
+                config, population_scale, transaction_scale)
 
             cur.execute("SELECT count(*) FROM transactions")
             if cur.fetchone()[0] > 0:
@@ -949,14 +985,13 @@ def run_db(population_scale, transaction_scale, strict=True, code_commit=None) -
             cur.execute("SELECT ARRAY(SELECT nextval('accounts_account_id_seq') "
                         "FROM generate_series(1, %s))", (len(accounts),))
             account_ids = list(cur.fetchone()[0])
-            account_ordinals = {aid: o for o, aid in enumerate(account_ids)}
 
             hasher = hashlib.sha256()
             cur.executemany(
                 """INSERT INTO customers (
                        run_id, customer_id, type, segment, opened_at, country, profile_json
                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                [(cid, run_id, c.type, c.segment, c.opened_at, c.country,
+                [(run_id, cid, c.type, c.segment, c.opened_at, c.country,
                   Jsonb(c.profile_json))
                  for cid, c in zip(customer_ids, customers)],
             )
@@ -966,7 +1001,7 @@ def run_db(population_scale, transaction_scale, strict=True, code_commit=None) -
                 """INSERT INTO accounts (
                        run_id, account_id, customer_id, currency, opened_at, dormant
                    ) VALUES (%s, %s, %s, %s, %s, %s)""",
-                [(aid, run_id, customer_ids[a.customer_index], a.currency,
+                [(run_id, aid, customer_ids[a.customer_index], a.currency,
                   a.opened_at, a.dormant)
                  for aid, a in zip(account_ids, accounts)],
             )
@@ -977,8 +1012,12 @@ def run_db(population_scale, transaction_scale, strict=True, code_commit=None) -
             batch: list[tuple] = []
             flush_at = 5000
             for t in iter_transactions(config, pop, txs, rng, accounts, customers):
-                hasher.update(tx_line(t, account_ordinals).encode())
-                batch.append((run_id, t.occurred_at, t.account_src, t.account_dst,
+                # Offline and DB runs hash the same ordinal endpoints. Only the
+                # insert maps those ordinals to the IDs allocated this run.
+                hasher.update(tx_line(t).encode())
+                account_src = db_account_endpoint(account_ids, t.account_src)
+                account_dst = db_account_endpoint(account_ids, t.account_dst)
+                batch.append((run_id, t.occurred_at, account_src, account_dst,
                               t.country_src, t.country_dst, t.amount, t.currency,
                               t.channel, t.kind, t.location_id))
                 n_tx += 1
@@ -1032,9 +1071,8 @@ def main() -> None:
     if args.scale is not None:
         raise SystemExit("--scale is ambiguous; use --population-scale and --transaction-scale")
     if args.dry_run:
-        config = dict(DEFAULT_CONFIG)
-        config = validate_config(config)
-        pop, txs = effective_scales(config, args.population_scale, args.transaction_scale)
+        config, pop, txs = effective_config(
+            DEFAULT_CONFIG, args.population_scale, args.transaction_scale)
         result = generate_offline(config, pop, txs, strict=not args.allow_shortfall)
         result["generator_version"] = GENERATOR_VERSION
         print(json.dumps(result, indent=2))
